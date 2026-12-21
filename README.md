@@ -6,7 +6,7 @@ The campaign contract adapts the two-signature ERC-721 flow in [LinkdropHQ/linkd
 
 ## Run
 
-Use Node 22.12 or newer. Anvil is required for the integration tests and optional for regular use. The compiler targets the Cancun EVM.
+Use Node 22.12 or newer and Foundry's Cast for production campaign creation. The integration tests use Cast and Anvil. The compiler targets the Cancun EVM.
 
 ```sh
 npm ci
@@ -18,11 +18,13 @@ Serve `dist/` over HTTPS, or use `npm run dev` for local development. The claim 
 
 ## Create a campaign
 
-Use an EVM RPC URL for your chosen chain and the collection address on that chain. Supply the distributor's private key to the CLI via `LINKDROP_OWNER_KEY` in your shell environment. The distributor must own every token in the list and have enough native currency for the deployment and approval transactions.
+Use an EVM RPC URL for your chosen chain and the collection address on that chain. The distributor must own every listed token and have enough native currency for deployment and approval. Import the distributor key using Cast's hidden prompts, then select the encrypted account by name.
 
 ```sh
+cast wallet import distributor --interactive
 mkdir -p campaigns
 npm run campaign -- create \
+  --account distributor \
   --rpc "$RPC_URL" \
   --collection "$NFT_COLLECTION" \
   --tokens 41-43 \
@@ -32,15 +34,27 @@ npm run campaign -- create \
 
 `--tokens 41-43` includes IDs 41, 42, and 43. You can mix individual IDs and ranges, such as `--tokens 41-43,48,51-53`. Ranges must be ascending, and the CLI rejects any ID that appears more than once.
 
-Links expire after 168 hours by default. Set `--hours` to choose a different lifetime. For Anvil, use `--dev` instead of supplying a private key. This selects Anvil's unlocked account 0 on a loopback RPC with chain ID 31337. In that case, use `http://localhost:5173/` as the claim URL and connect your browser wallet to the same Anvil chain.
+Cast reads the private key from its encrypted keystore and signs the deployment, approval, and each claim authorization. Use `--keystore /path/to/keyfile` to select a Cast keyfile by path. For unattended signing, pass `--password-file /path/to/password-file` and keep the file private outside the repository. Without that flag, Cast prompts for the keystore password.
 
-The CLI checks token ownership, deploys the campaign, saves the links, and calls `setApprovalForAll` on the collection for the new campaign address. Distribute the individual URLs from `campaigns/drop-1/campaign.json`. Keep that file private because it contains all the bearer links.
+Links expire after 168 hours by default. Set `--hours` to choose a different lifetime. For Anvil, use `--dev` in place of `--account`. This selects unlocked account 0 on a loopback RPC with chain ID 31337. In that case, use `http://localhost:5173/` as the claim URL and connect your browser wallet to the same Anvil chain.
+
+The CLI checks token ownership, deploys the campaign, saves the links, and sends one `setApprovalForAll` transaction for the campaign. The output directory contains two files.
+
+- `campaign.json` holds the private claim URLs. Share individual URLs with recipients.
+- `deployment.json` holds the public chain ID, campaign contract, collection, and distributor for the claim page.
 
 If approval fails after deployment, retry using the same distributor and output directory. The command checks the original deployment transaction against the compiled bytecode before granting approval.
 
 ```sh
-npm run campaign -- approve --rpc "$RPC_URL" --out campaigns/drop-1
+npm run campaign -- approve --account distributor --rpc "$RPC_URL" --out campaigns/drop-1
 ```
+
+## Publish the claim page
+
+1. Add the object from `campaigns/drop-1/deployment.json` to the array in `web/campaigns.json`. The checked-in allowlist starts empty. Add one entry per trusted deployment.
+2. Run `npm run build` and serve `dist/` over HTTPS at the URL passed to `--claim-url`. Rebuild and redeploy the page when the allowlist changes.
+
+The page checks the URL and its campaign signature against the allowlist before connecting a wallet. It then checks the campaign's collection and distributor on-chain and verifies the expected ERC-721 transfer in the transaction receipt.
 
 ## Security model
 

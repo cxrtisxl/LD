@@ -1,6 +1,9 @@
-import { BrowserProvider, Contract, getAddress, toQuantity } from 'ethers'
+import { BrowserProvider, Contract, getAddress, Interface, toQuantity, verifyTypedData } from 'ethers'
 import { abi } from '../artifacts/LinkdropCampaign.json'
-import { decodeLink, domainFor, receiveTypes } from '../shared/link.js'
+import { decodeLink, domainFor, dropTypes, receiveTypes } from '../shared/link.js'
+import allowedCampaigns from './campaigns.json'
+
+const erc721 = new Interface(['event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)'])
 
 const element = (id) => document.getElementById(id)
 const action = element('action')
@@ -64,7 +67,7 @@ function resetAccount() {
   showStatus('')
 }
 
-async function submit(link) {
+async function submit(link, deployment) {
   const { provider, signer, address } = account
   const chainId = BigInt(await provider.send('eth_chainId', [])).toString()
   if (chainId !== link.chainId) throw new Error(`Switch your wallet to chain ${link.chainId}.`)
@@ -74,8 +77,11 @@ async function submit(link) {
   }
 
   const { linkId, tokenId, deadline } = link.drop
-  const contract = new Contract(link.campaign, abi, signer)
-  if (await contract.collection() !== link.collection) throw new Error('The collection does not match the campaign.')
+  const contract = new Contract(deployment.campaign, abi, signer)
+  const [collection, distributor] = await Promise.all([contract.collection(), contract.distributor()])
+  if (collection !== deployment.collection || distributor !== deployment.distributor) {
+    throw new Error('The on-chain campaign differs from the configured deployment.')
+  }
   if (await contract.claimed(linkId)) throw new Error('This link has already been claimed.')
   const recipientSignature = await link.linkWallet.signTypedData(
     domainFor(link), receiveTypes, { ...link.drop, recipient: address },
@@ -87,7 +93,17 @@ async function submit(link) {
   const transaction = await contract.claim(...args)
   submittedHash = transaction.hash
   showStatus(`Waiting for confirmation. Transaction ${submittedHash}`)
-  await transaction.wait()
+  const receipt = await transaction.wait()
+  const topics = erc721.encodeFilterTopics('Transfer', [distributor, address, tokenId])
+  const transferred = receipt.logs.some((log) =>
+    log.address === collection && log.data === '0x' && log.topics.length === topics.length
+    && log.topics.every((topic, index) => topic === topics[index]),
+  )
+  if (!transferred) {
+    action.textContent = 'Transaction confirmed'
+    showStatus(`Transaction ${submittedHash} confirmed without the expected NFT transfer.`, true)
+    return
+  }
   action.textContent = 'Claimed'
   showStatus(`NFT #${tokenId} was sent to ${address}.`)
 }
@@ -105,6 +121,36 @@ function start() {
     return
   }
 
+  let deployment
+  try {
+    const [configured, ...duplicates] = allowedCampaigns.filter(({ chainId, campaign }) =>
+      String(chainId) === link.chainId && getAddress(campaign) === link.campaign,
+    )
+    if (!configured) {
+      showStatus('This chain and campaign are outside this page’s allowlist.', true)
+      return
+    }
+    if (duplicates.length) throw new Error('The campaign has duplicate allowlist entries.')
+    deployment = {
+      campaign: getAddress(configured.campaign),
+      collection: getAddress(configured.collection),
+      distributor: getAddress(configured.distributor),
+    }
+  } catch {
+    showStatus('The claim page’s campaign configuration is invalid.', true)
+    return
+  }
+
+  try {
+    const distributor = verifyTypedData(domainFor(link), dropTypes, link.drop, link.signature)
+    if (link.collection !== deployment.collection || distributor !== deployment.distributor) {
+      throw new Error('The link does not match the approved campaign.')
+    }
+  } catch {
+    showStatus('The link does not match the approved campaign.', true)
+    return
+  }
+
   display(link)
   window.ethereum?.on?.('accountsChanged', resetAccount)
   window.ethereum?.on?.('chainChanged', resetAccount)
@@ -114,7 +160,7 @@ function start() {
     showStatus('')
     try {
       if (account) {
-        await submit(link)
+        await submit(link, deployment)
       } else {
         account = await connect(link.chainId)
         element('wallet').textContent = account.address

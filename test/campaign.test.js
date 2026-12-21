@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { Contract, ContractFactory, JsonRpcProvider } from 'ethers'
+import { Contract, ContractFactory, getAddress, JsonRpcProvider, parseEther, toQuantity } from 'ethers'
 import { decodeLink, domainFor, dropTypes, receiveTypes } from '../shared/link.js'
 
 const execute = promisify(execFile)
@@ -126,6 +126,49 @@ test('CLI rejects descending ranges and overlaps before deploying', async () => 
   }
   await assert.rejects(stat(invalidOutput), { code: 'ENOENT' })
 })
+
+test('Cast keystore signs a multi-token campaign with one approval transaction', async () => {
+  const keyDirectory = join(temporary, 'keystores')
+  await mkdir(keyDirectory, { mode: 0o700 })
+  const passwordFile = join(temporary, 'test-password')
+  const password = 'Temporary local test password'
+  await writeFile(passwordFile, password, { mode: 0o600 })
+  await execute('cast', ['wallet', 'new', keyDirectory, 'distributor'], {
+    env: { ...process.env, CAST_PASSWORD: password },
+  })
+  const keystoreArgs = ['--keystore', join(keyDirectory, 'distributor'), '--password-file', passwordFile]
+  const { stdout } = await execute('cast', ['wallet', 'address', ...keystoreArgs])
+  const castDistributor = getAddress(stdout.trim())
+  await provider.send('anvil_setBalance', [castDistributor, toQuantity(parseEther('1'))])
+  for (const tokenId of [51, 52, 53]) {
+    await (await nft.mint(castDistributor, tokenId)).wait()
+  }
+
+  const out = join(temporary, 'cast-campaign')
+  const castArgs = [...keystoreArgs, '--rpc', rpc, '--out', out]
+  await execute(process.execPath, [
+    cli, 'create', ...castArgs, '--collection', await nft.getAddress(),
+    '--tokens', '51-53', '--claim-url', 'http://localhost:5173/',
+  ])
+  const castManifest = JSON.parse(await readFile(join(out, 'campaign.json'), 'utf8'))
+  const deployment = JSON.parse(await readFile(join(out, 'deployment.json'), 'utf8'))
+  assert.deepEqual(deployment, {
+    chainId: '31337', distributor: castDistributor, collection: await nft.getAddress(), campaign: castManifest.campaign,
+  })
+  assert.deepEqual(castManifest.links.map(({ tokenId }) => tokenId), ['51', '52', '53'])
+  assert.equal(await provider.getTransactionCount(castDistributor), 2)
+  const approvals = await nft.queryFilter(nft.filters.ApprovalForAll(castDistributor, deployment.campaign))
+  assert.equal(approvals.length, 1)
+  assert.equal(approvals[0].args.approved, true)
+
+  await execute(process.execPath, [cli, 'approve', ...castArgs])
+  assert.equal(await provider.getTransactionCount(castDistributor), 2)
+  const link = decodeLink(new URL(castManifest.links[0].url).hash)
+  const { abi } = await loadArtifact('LinkdropCampaign')
+  const castCampaign = new Contract(deployment.campaign, abi, recipient)
+  await (await castCampaign.claim(...await claimArguments(link, recipient.address))).wait()
+  assert.equal(await nft.ownerOf(51), recipient.address)
+}, { timeout: 30000 })
 
 test('the recipient can claim the exact NFT and the link is consumed once', async () => {
   const link = linkFor(0)

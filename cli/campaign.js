@@ -2,7 +2,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Contract, ContractFactory, getAddress, JsonRpcProvider, Wallet } from 'ethers'
-import { claimBaseUrl, domainFor, dropTypes, encodeLink, uint256 } from '../shared/link.js'
+import { claimBaseUrl, domainFor, encodeLink, uint256 } from '../shared/link.js'
+import { getDistributor } from './distributor.js'
 
 const ERC721 = [
   'function ownerOf(uint256 tokenId) view returns (address)',
@@ -11,16 +12,19 @@ const ERC721 = [
 ]
 
 const usage = `Usage:
-  npm run campaign -- create --collection ADDRESS --tokens 1-3 --claim-url HTTPS_URL --out DIRECTORY
-  npm run campaign -- approve --out DIRECTORY
+  npm run campaign -- create --account NAME --collection ADDRESS --tokens 1-3 --claim-url HTTPS_URL --out DIRECTORY
+  npm run campaign -- approve --account NAME --out DIRECTORY
 
 Options:
   --tokens LIST   Comma-separated IDs and inclusive ranges, e.g. 1-3,8,10-12
   --rpc URL       EVM RPC URL (default http://127.0.0.1:8545)
   --hours N       Hours until expiry, from chain time (default 168)
+  --account NAME  Cast keystore account
+  --keystore PATH Encrypted Cast keystore file, as an alternative to --account
+  --password-file PATH  Keystore password file for unattended signing
   --dev           Use unlocked account 0 on a loopback RPC with chain ID 31337
 
-Use LINKDROP_OWNER_KEY for a key supplied by your environment. Run npm run compile first.`
+Run npm run compile first.`
 
 function parseTokenRanges(specification) {
   const ranges = specification.split(',').map((entry) => {
@@ -45,31 +49,18 @@ function* expandTokenRanges(ranges) {
   }
 }
 
-async function getDistributor(provider, rpc, dev, chainId) {
-  if (dev) {
-    if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(rpc).hostname) || chainId !== '31337') {
-      throw new Error('--dev requires a loopback RPC and chain ID 31337.')
-    }
-    return provider.getSigner(0)
-  }
-  try {
-    return new Wallet(process.env.LINKDROP_OWNER_KEY, provider)
-  } catch {
-    throw new Error('Set LINKDROP_OWNER_KEY to a valid distributor private key, or use --dev for Anvil.')
-  }
-}
-
-async function ensureApproval(nft, distributor, campaign) {
-  if (await nft.isApprovedForAll(distributor, campaign)) return
-  const approval = await nft.setApprovalForAll(campaign, true)
-  console.log(`Approval transaction: ${approval.hash}`)
-  await approval.wait()
-  if (!await nft.isApprovedForAll(distributor, campaign)) {
+async function ensureApproval({ provider, signer }, nft, campaign) {
+  if (await nft.isApprovedForAll(signer.address, campaign)) return
+  const data = nft.interface.encodeFunctionData('setApprovalForAll', [campaign, true])
+  const approval = await signer.send({ to: await nft.getAddress(), data })
+  console.log(`Approval transaction: ${approval}`)
+  const receipt = await provider.waitForTransaction(approval)
+  if (receipt?.status !== 1 || !await nft.isApprovedForAll(signer.address, campaign)) {
     throw new Error('The collection did not grant the campaign operator approval.')
   }
 }
 
-async function createCampaign({ values, provider, factory, distributor, chainId, directory }) {
+async function createCampaign({ values, provider, factory, signer, chainId, directory }) {
   if (!values.collection || !values.tokens || !values['claim-url']) {
     throw new Error('Create requires --collection, --tokens, and --claim-url.')
   }
@@ -83,45 +74,53 @@ async function createCampaign({ values, provider, factory, distributor, chainId,
   if (expiry > 8_640_000_000_000n) throw new Error('Expiry exceeds the supported date range.')
   const deadline = expiry.toString()
 
-  const nft = new Contract(collection, ERC721, factory.runner)
+  const distributor = signer.address
+  const nft = new Contract(collection, ERC721, provider)
   for (const tokenId of expandTokenRanges(tokenRanges)) {
     const owner = await nft.ownerOf(tokenId)
     if (owner !== distributor) throw new Error(`The distributor does not own token #${tokenId}.`)
   }
 
   await mkdir(directory, { mode: 0o700 })
-  const deployed = await factory.deploy(collection)
-  const deployment = deployed.deploymentTransaction()
-  console.log(`Deployment transaction: ${deployment.hash}`)
-  await deployed.waitForDeployment()
-  const campaign = await deployed.getAddress()
+  const deployment = await signer.send(await factory.getDeployTransaction(collection))
+  console.log(`Deployment transaction: ${deployment}`)
+  const receipt = await provider.waitForTransaction(deployment)
+  if (receipt?.status !== 1 || !receipt.contractAddress || receipt.from !== distributor) {
+    throw new Error('The campaign deployment could not be confirmed.')
+  }
+  const campaign = receipt.contractAddress
   const domain = domainFor({ chainId, campaign })
 
   const links = []
   for (const tokenId of expandTokenRanges(tokenRanges)) {
     const linkWallet = Wallet.createRandom()
     const drop = { linkId: linkWallet.address, tokenId, deadline }
-    const signature = await factory.runner.signTypedData(domain, dropTypes, drop)
+    const signature = await signer.signDrop(domain, drop)
     const url = encodeLink(baseUrl, {
       chainId, campaign, collection, tokenId, deadline, linkKey: linkWallet.privateKey, signature,
     })
     links.push({ tokenId, linkId: drop.linkId, url })
   }
 
-  const manifest = { chainId, distributor, campaign, collection, deadline, deployment: deployment.hash, links }
+  const publicDeployment = { chainId, distributor, campaign, collection }
+  const manifest = { ...publicDeployment, deadline, deployment, links }
   const path = join(directory, 'campaign.json')
   await writeFile(path, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
   console.log(`Saved ${links.length} private claim link(s) to ${path}.`)
+  const publicPath = join(directory, 'deployment.json')
+  await writeFile(publicPath, JSON.stringify(publicDeployment, null, 2) + '\n', { flag: 'wx' })
+  console.log(`Saved public allowlist entry to ${publicPath}.`)
 
   try {
-    await ensureApproval(nft, distributor, campaign)
+    await ensureApproval({ provider, signer }, nft, campaign)
   } catch (error) {
     console.error('Campaign deployed and links saved. Use the approve command with the same --out to retry approval.')
     throw error
   }
 }
 
-async function approveCampaign({ provider, factory, distributor, chainId, directory }) {
+async function approveCampaign({ provider, factory, signer, chainId, directory }) {
+  const distributor = signer.address
   const manifest = JSON.parse(await readFile(join(directory, 'campaign.json'), 'utf8'))
   if (manifest.chainId !== chainId || manifest.distributor !== distributor) {
     throw new Error('The selected chain and distributor must match the campaign manifest.')
@@ -135,8 +134,8 @@ async function approveCampaign({ provider, factory, distributor, chainId, direct
       || transaction.to !== null || transaction.data !== expected.data) {
     throw new Error('The manifest does not match a confirmed deployment of this campaign contract.')
   }
-  const nft = new Contract(collection, ERC721, factory.runner)
-  await ensureApproval(nft, distributor, campaign)
+  const nft = new Contract(collection, ERC721, provider)
+  await ensureApproval({ provider, signer }, nft, campaign)
 }
 
 async function main() {
@@ -149,6 +148,9 @@ async function main() {
       'claim-url': { type: 'string' },
       out: { type: 'string' },
       hours: { type: 'string', default: '168' },
+      account: { type: 'string' },
+      keystore: { type: 'string' },
+      'password-file': { type: 'string' },
       dev: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -161,15 +163,18 @@ async function main() {
   if (positionals.length !== 1 || !['create', 'approve'].includes(command) || !values.out) {
     throw new Error('Specify create or approve and an --out directory. See --help.')
   }
+  if ([values.dev, values.account, values.keystore].filter(Boolean).length !== 1) {
+    throw new Error('Choose one of --account, --keystore, or --dev.')
+  }
+  if (values.dev && values['password-file']) throw new Error('--password-file requires a Cast keystore.')
 
   const artifact = JSON.parse(await readFile(new URL('../artifacts/LinkdropCampaign.json', import.meta.url), 'utf8'))
   const provider = new JsonRpcProvider(values.rpc, undefined, { cacheTimeout: -1, pollingInterval: 500 })
   try {
     const chainId = (await provider.getNetwork()).chainId.toString()
-    const signer = await getDistributor(provider, values.rpc, values.dev, chainId)
-    const distributor = await signer.getAddress()
-    const factory = new ContractFactory(artifact.abi, artifact.bytecode, signer)
-    const options = { values, provider, factory, distributor, chainId, directory: resolve(values.out) }
+    const signer = await getDistributor(provider, values, chainId)
+    const factory = new ContractFactory(artifact.abi, artifact.bytecode)
+    const options = { values, provider, factory, signer, chainId, directory: resolve(values.out) }
     if (command === 'create') await createCampaign(options)
     else await approveCampaign(options)
     console.log('Campaign approved for claims.')
