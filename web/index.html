@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Claim an NFT · Linkdrop</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="brand">Linkdrop</header>
+      <main>
+        <section class="card" aria-labelledby="title">
+          <h1 id="title">Claim an NFT</h1>
+          <div id="details" hidden>
+            <div class="token">
+              <span>Token ID</span>
+              <strong id="token"></strong>
+            </div>
+            <dl class="details">
+              <div><dt>Collection</dt><dd id="collection" class="address"></dd></div>
+              <div><dt>Campaign</dt><dd id="campaign" class="address"></dd></div>
+              <div><dt>Chain ID</dt><dd id="chain"></dd></div>
+              <div><dt>Expires</dt><dd id="expiry"></dd></div>
+              <div id="wallet-row" hidden><dt>Receiving wallet</dt><dd id="wallet" class="address"></dd></div>
+            </dl>
+            <button id="action" type="button" hidden>Connect wallet</button>
+          </div>
+          <p id="status" role="status" aria-live="polite">Loading claim details…</p>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

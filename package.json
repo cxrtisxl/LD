@@ -1,0 +1,26 @@
+{
+  "name": "ld",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "compile": "node scripts/compile.js",
+    "campaign": "node cli/campaign.js",
+    "dev": "npm run compile && vite web",
+    "build": "npm run compile && vite build web --outDir ../dist --emptyOutDir --base ./",
+    "test": "npm run compile && node --test"
+  },
+  "dependencies": {
+    "ethers": "6.18.0"
+  },
+  "devDependencies": {
+    "@openzeppelin/contracts": "5.6.1",
+    "solc": "0.8.39",
+    "vite": "7.3.8"
+  },
+  "overrides": {
+    "solc": { "tmp": "0.2.7" }
+  }
+}
