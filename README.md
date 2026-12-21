@@ -25,10 +25,12 @@ mkdir -p campaigns
 npm run campaign -- create \
   --rpc "$RPC_URL" \
   --collection "$NFT_COLLECTION" \
-  --tokens 41,42,43 \
+  --tokens 41-43 \
   --claim-url https://claims.example.com/ \
   --out campaigns/drop-1
 ```
+
+`--tokens 41-43` includes IDs 41, 42, and 43. You can mix individual IDs and ranges, such as `--tokens 41-43,48,51-53`. Ranges must be ascending, and the CLI rejects any ID that appears more than once.
 
 Links expire after 168 hours by default. Set `--hours` to choose a different lifetime. For Anvil, use `--dev` instead of supplying a private key. This selects Anvil's unlocked account 0 on a loopback RPC with chain ID 31337. In that case, use `http://localhost:5173/` as the claim URL and connect your browser wallet to the same Anvil chain.
 

@@ -84,7 +84,7 @@ before(async () => {
 
   const { stdout } = await execute(process.execPath, [
     cli, 'create', '--dev', '--rpc', rpc, '--collection', await nft.getAddress(),
-    '--tokens', '41,42,43', '--claim-url', 'http://localhost:5173/', '--out', directory,
+    '--tokens', '41-42,43', '--claim-url', 'http://localhost:5173/', '--out', directory,
   ])
   const manifestPath = join(directory, 'campaign.json')
   manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
@@ -104,12 +104,27 @@ after(async () => {
   if (temporary) await rm(temporary, { recursive: true })
 })
 
-test('CLI deploys a campaign for the given collection and issues one link per NFT', async () => {
+test('CLI deploys a campaign and issues one link per NFT from a range and an individual ID', async () => {
   assert.equal(await campaign.distributor(), distributor.address)
   assert.equal(await campaign.collection(), await nft.getAddress())
   assert.ok(await nft.isApprovedForAll(distributor.address, manifest.campaign))
   assert.deepEqual(manifest.links.map(({ tokenId }) => tokenId), ['41', '42', '43'])
   assert.equal(new Set(manifest.links.map(({ linkId }) => linkId)).size, 3)
+})
+
+test('CLI rejects descending ranges and overlaps before deploying', async () => {
+  const invalidOutput = join(temporary, 'invalid')
+  const args = [
+    cli, 'create', '--dev', '--rpc', rpc, '--collection', await nft.getAddress(),
+    '--claim-url', 'http://localhost:5173/', '--out', invalidOutput,
+  ]
+  for (const [tokens, error] of [
+    ['43-41', /Token range must be ascending/],
+    ['42,41-43', /Token IDs must be unique/],
+  ]) {
+    await assert.rejects(execute(process.execPath, [...args, '--tokens', tokens]), { message: error })
+  }
+  await assert.rejects(stat(invalidOutput), { code: 'ENOENT' })
 })
 
 test('the recipient can claim the exact NFT and the link is consumed once', async () => {

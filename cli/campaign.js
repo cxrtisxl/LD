@@ -11,15 +11,39 @@ const ERC721 = [
 ]
 
 const usage = `Usage:
-  npm run campaign -- create --collection ADDRESS --tokens 1,2,3 --claim-url HTTPS_URL --out DIRECTORY
+  npm run campaign -- create --collection ADDRESS --tokens 1-3 --claim-url HTTPS_URL --out DIRECTORY
   npm run campaign -- approve --out DIRECTORY
 
 Options:
+  --tokens LIST   Comma-separated IDs and inclusive ranges, e.g. 1-3,8,10-12
   --rpc URL       EVM RPC URL (default http://127.0.0.1:8545)
   --hours N       Hours until expiry, from chain time (default 168)
   --dev           Use unlocked account 0 on a loopback RPC with chain ID 31337
 
 Use LINKDROP_OWNER_KEY for a key supplied by your environment. Run npm run compile first.`
+
+function parseTokenRanges(specification) {
+  const ranges = specification.split(',').map((entry) => {
+    const bounds = entry.split('-')
+    if (bounds.length > 2) throw new Error(`Invalid token range: ${entry}.`)
+    const [start, end = start] = bounds.map((bound) => BigInt(uint256(bound.trim())))
+    if (end < start) throw new Error(`Token range must be ascending: ${entry}.`)
+    return { start, end }
+  })
+
+  let previousEnd = -1n
+  for (const { start, end } of ranges.toSorted((a, b) => Number(a.start - b.start))) {
+    if (start <= previousEnd) throw new Error('Token IDs must be unique. Check for overlapping ranges.')
+    previousEnd = end
+  }
+  return ranges
+}
+
+function* expandTokenRanges(ranges) {
+  for (const { start, end } of ranges) {
+    for (let id = start; id <= end; id++) yield id.toString()
+  }
+}
 
 async function getDistributor(provider, rpc, dev, chainId) {
   if (dev) {
@@ -51,8 +75,7 @@ async function createCampaign({ values, provider, factory, distributor, chainId,
   }
   const collection = getAddress(values.collection)
   const baseUrl = claimBaseUrl(values['claim-url']).href
-  const tokenIds = values.tokens.split(',').map((value) => uint256(value.trim()))
-  if (new Set(tokenIds).size !== tokenIds.length) throw new Error('Token IDs must be unique.')
+  const tokenRanges = parseTokenRanges(values.tokens)
   const hours = BigInt(uint256(values.hours))
   if (hours < 1n) throw new Error('--hours must be positive.')
   const block = await provider.getBlock('latest')
@@ -61,7 +84,7 @@ async function createCampaign({ values, provider, factory, distributor, chainId,
   const deadline = expiry.toString()
 
   const nft = new Contract(collection, ERC721, factory.runner)
-  for (const tokenId of tokenIds) {
+  for (const tokenId of expandTokenRanges(tokenRanges)) {
     const owner = await nft.ownerOf(tokenId)
     if (owner !== distributor) throw new Error(`The distributor does not own token #${tokenId}.`)
   }
@@ -75,7 +98,7 @@ async function createCampaign({ values, provider, factory, distributor, chainId,
   const domain = domainFor({ chainId, campaign })
 
   const links = []
-  for (const tokenId of tokenIds) {
+  for (const tokenId of expandTokenRanges(tokenRanges)) {
     const linkWallet = Wallet.createRandom()
     const drop = { linkId: linkWallet.address, tokenId, deadline }
     const signature = await factory.runner.signTypedData(domain, dropTypes, drop)
